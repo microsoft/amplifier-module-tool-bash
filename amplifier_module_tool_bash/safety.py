@@ -281,6 +281,25 @@ class SafetyValidator:
             self._override_allows = self.config.safety_overrides.get("allow", [])
             self._override_blocks = self.config.safety_overrides.get("block", [])
 
+    def _blocked_pattern_hint(self) -> str:
+        """Return an accurate module-config hint for a profile-blocked command."""
+        if self.profile.allow_overrides:
+            return (
+                "Configure tool-bash module settings in Amplifier settings "
+                "(not a bash tool argument): add a matching wildcard pattern "
+                "to allowed_commands or safety_overrides.allow (for example "
+                "['sudo *'] or ['sudo apt *']), or set safety_profile to "
+                "'permissive' or 'unrestricted'."
+            )
+        return (
+            "Configure tool-bash module settings in Amplifier settings "
+            "(not a bash tool argument): set safety_profile to "
+            "'permissive' (allows sudo while blocking rm -rf /), "
+            "'standard' with allowed_commands or safety_overrides.allow "
+            "wildcard patterns (for example ['sudo *'] or ['sudo apt *']), "
+            "or 'unrestricted'."
+        )
+
     def validate(self, command: str) -> SafetyResult:
         """Validate a command against safety rules.
 
@@ -308,7 +327,7 @@ class SafetyValidator:
                         allowed=False,
                         reason=pattern.reason,
                         matched_pattern=pattern.pattern,
-                        hint="Use safety_profile: 'permissive' or 'unrestricted' for container/VM environments",
+                        hint=self._blocked_pattern_hint(),
                     )
         except _UnsafeShellSyntax as exc:
             return SafetyResult(
@@ -328,7 +347,12 @@ class SafetyValidator:
                     allowed=False,
                     reason=f"Matches custom denied pattern: {denied}",
                     matched_pattern=denied,
-                    hint="Remove from denied_commands or add to allowed_commands (if profile allows overrides)",
+                    hint=(
+                        "Configure tool-bash module settings in Amplifier settings "
+                        "(not a bash tool argument): remove from denied_commands or "
+                        "allow via allowed_commands/safety_overrides.allow "
+                        "(requires safety_profile 'standard' or 'permissive')."
+                    ),
                 )
 
         # 5. Check override blocks (from safety_overrides.block)
@@ -338,7 +362,10 @@ class SafetyValidator:
                     allowed=False,
                     reason=f"Blocked by safety_overrides: {block_pattern}",
                     matched_pattern=block_pattern,
-                    hint="Remove from safety_overrides.block",
+                    hint=(
+                        "Configure tool-bash module settings in Amplifier settings "
+                        "(not a bash tool argument): remove from safety_overrides.block."
+                    ),
                 )
 
         # 6. Default: allow

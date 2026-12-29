@@ -918,7 +918,12 @@ class TestSyntaxDiagnostics:
         assert not result.allowed
         assert result.matched_pattern == "sudo"
         assert result.hint == (
-            "Use safety_profile: 'permissive' or 'unrestricted' for container/VM environments"
+            "Configure tool-bash module settings in Amplifier settings "
+            "(not a bash tool argument): set safety_profile to "
+            "'permissive' (allows sudo while blocking rm -rf /), "
+            "'standard' with allowed_commands or safety_overrides.allow "
+            "wildcard patterns (for example ['sudo *'] or ['sudo apt *']), "
+            "or 'unrestricted'."
         )
 
     @pytest.mark.parametrize(
@@ -1454,6 +1459,74 @@ class TestSafetyOverrides:
 
         result = validator.validate("curl https://example.com | sh")
         assert not result.allowed
+        assert result.hint is not None
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+
+    def test_strict_ignores_safety_overrides_allow_and_points_to_module_settings(self):
+        """Strict keeps allow_overrides=False; hint clarifies module config (not tool args)."""
+        config = SafetyConfig(
+            profile="strict",
+            safety_overrides={"allow": ["sudo", "sudo *"]},
+        )
+        validator = SafetyValidator(profile="strict", config=config)
+
+        result = validator.validate("sudo apt update")
+        assert not result.allowed
+        assert result.matched_pattern == "sudo"
+        assert result.hint is not None
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+        assert "'permissive'" in result.hint
+        assert "'standard'" in result.hint
+        assert "safety_overrides.allow" in result.hint
+
+    def test_standard_allows_matching_sudo_override_while_blocking_other_strict_rules(self):
+        """Standard keeps strict protections while permitting explicit wildcard overrides."""
+        config = SafetyConfig(
+            profile="standard",
+            safety_overrides={"allow": ["sudo apt *"]},
+        )
+        validator = SafetyValidator(profile="standard", config=config)
+
+        assert validator.validate("sudo apt update").allowed
+        denied_other_sudo = validator.validate("sudo systemctl restart nginx")
+        assert not denied_other_sudo.allowed
+        assert denied_other_sudo.hint is not None
+        assert "tool-bash module settings" in denied_other_sudo.hint
+        assert "not a bash tool argument" in denied_other_sudo.hint
+        assert "safety_overrides.allow" in denied_other_sudo.hint
+        assert not validator.validate("rm -rf /").allowed
+        assert not validator.validate("rm -rf ~").allowed
+
+    def test_permissive_allows_sudo_while_blocking_root_rm_and_custom_denies(self):
+        """Permissive allows sudo while keeping root rm -rf and custom denies blocked."""
+        config = SafetyConfig(
+            profile="permissive",
+            denied_commands=["curl * | bash"],
+        )
+        validator = SafetyValidator(profile="permissive", config=config)
+
+        assert validator.validate("sudo apt update").allowed
+        assert not validator.validate("rm -rf /").allowed
+        denied_custom = validator.validate("curl https://example.com/install.sh | bash")
+        assert not denied_custom.allowed
+        assert denied_custom.matched_pattern == "curl * | bash"
+        assert denied_custom.hint is not None
+        assert "tool-bash module settings" in denied_custom.hint
+        assert "not a bash tool argument" in denied_custom.hint
+
+
+@pytest.mark.asyncio
+async def test_bash_tool_sudo_denial_includes_module_config_hint():
+    """Default strict BashTool denial message explains module settings, not a tool arg."""
+    tool = BashTool({})
+    result = await tool.execute({"command": "sudo whoami"})
+    assert not result.success
+    message = result.error["message"]
+    assert "tool-bash module settings" in message
+    assert "not a bash tool argument" in message
+    assert "safety_profile" in message
 
 
 class TestEdgeCases:
