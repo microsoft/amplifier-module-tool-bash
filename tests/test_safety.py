@@ -918,7 +918,14 @@ class TestSyntaxDiagnostics:
         assert not result.allowed
         assert result.matched_pattern == "sudo"
         assert result.hint == (
-            "Use safety_profile: 'permissive' or 'unrestricted' for container/VM environments"
+            "The 'strict' profile ignores allowlist overrides. Ask the user to "
+            "configure tool-bash module settings in Amplifier settings "
+            "(not a bash tool argument): set safety_profile to 'standard' with "
+            "narrow allowed_commands or safety_overrides.allow patterns (for "
+            "example ['sudo apt-get update']; allowlist patterns match the "
+            "entire command line before block rules), 'permissive' (allows this "
+            "rule while keeping root rm -rf / and fork-bomb blocks), or "
+            "'unrestricted'."
         )
 
     @pytest.mark.parametrize(
@@ -1454,6 +1461,120 @@ class TestSafetyOverrides:
 
         result = validator.validate("curl https://example.com | sh")
         assert not result.allowed
+        assert result.hint is not None
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+
+    def test_strict_ignores_safety_overrides_allow_and_points_to_module_settings(self):
+        """Strict keeps allow_overrides=False; hint clarifies module config and narrow patterns."""
+        config = SafetyConfig(
+            profile="strict",
+            safety_overrides={"allow": ["sudo", "sudo apt-get update"]},
+        )
+        validator = SafetyValidator(profile="strict", config=config)
+
+        result = validator.validate("sudo apt-get update")
+        assert not result.allowed
+        assert result.matched_pattern == "sudo"
+        assert result.hint is not None
+        assert "ignores allowlist overrides" in result.hint
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+        assert "'permissive'" in result.hint
+        assert "'standard'" in result.hint
+        assert "safety_overrides.allow" in result.hint
+        assert "entire command line before block rules" in result.hint
+        assert "'sudo *'" not in result.hint
+        assert "sudo apt-get update" in result.hint
+
+    def test_standard_allows_matching_sudo_override_while_blocking_other_strict_rules(self):
+        """Standard keeps strict protections while permitting explicit allowlist overrides."""
+        config = SafetyConfig(
+            profile="standard",
+            safety_overrides={"allow": ["sudo apt-get update"]},
+        )
+        validator = SafetyValidator(profile="standard", config=config)
+
+        assert validator.validate("sudo apt-get update").allowed
+        denied_other_sudo = validator.validate("sudo systemctl restart nginx")
+        assert not denied_other_sudo.allowed
+        assert denied_other_sudo.hint is not None
+        assert "tool-bash module settings" in denied_other_sudo.hint
+        assert "not a bash tool argument" in denied_other_sudo.hint
+        assert "safety_overrides.allow" in denied_other_sudo.hint
+        assert "'permissive'" in denied_other_sudo.hint
+        assert "entire command line before block rules" in denied_other_sudo.hint
+        assert "'sudo *'" not in denied_other_sudo.hint
+        assert not validator.validate("rm -rf /").allowed
+        assert not validator.validate("rm -rf ~").allowed
+
+    @pytest.mark.parametrize("command", ["rm -rf /", "rm -fr /", ":(){ :|:& };:"])
+    def test_permissive_blocked_command_never_recommends_permissive(self, command):
+        """Commands blocked under permissive must never recommend switching to permissive."""
+        validator = SafetyValidator(profile="permissive")
+        result = validator.validate(command)
+        assert not result.allowed
+        assert result.hint is not None
+        assert "permissive" not in result.hint.lower()
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+        assert "safety_overrides.allow" in result.hint
+        assert "allowed_commands" in result.hint
+        assert "entire command line before block rules" in result.hint
+        assert "'unrestricted'" in result.hint
+        assert "'sudo *'" not in result.hint
+
+    @pytest.mark.parametrize("profile", ["strict", "standard"])
+    @pytest.mark.parametrize(
+        "command",
+        ["rm -rf /", "rm -fr /", ":(){ :|:& };:", "sudo true && :(){ :|:& };:"],
+    )
+    def test_catastrophic_rules_blocked_in_permissive_never_recommend_permissive(
+        self, profile, command
+    ):
+        """Strict/standard hints must not suggest permissive for commands permissive also blocks."""
+        validator = SafetyValidator(profile=profile)
+        result = validator.validate(command)
+        assert not result.allowed
+        assert result.hint is not None
+        assert "permissive" not in result.hint.lower()
+        assert "tool-bash module settings" in result.hint
+        assert "not a bash tool argument" in result.hint
+        assert "entire command line before block rules" in result.hint
+        assert "'unrestricted'" in result.hint
+        assert "'sudo *'" not in result.hint
+        if profile == "strict":
+            assert "ignores allowlist overrides" in result.hint
+            assert "'standard'" in result.hint
+
+    def test_permissive_allows_sudo_while_blocking_root_rm_and_custom_denies(self):
+        """Permissive allows sudo while keeping root rm -rf and custom denies blocked."""
+        config = SafetyConfig(
+            profile="permissive",
+            denied_commands=["curl * | bash"],
+        )
+        validator = SafetyValidator(profile="permissive", config=config)
+
+        assert validator.validate("sudo apt update").allowed
+        assert not validator.validate("rm -rf /").allowed
+        denied_custom = validator.validate("curl https://example.com/install.sh | bash")
+        assert not denied_custom.allowed
+        assert denied_custom.matched_pattern == "curl * | bash"
+        assert denied_custom.hint is not None
+        assert "tool-bash module settings" in denied_custom.hint
+        assert "not a bash tool argument" in denied_custom.hint
+
+
+@pytest.mark.asyncio
+async def test_bash_tool_sudo_denial_includes_module_config_hint():
+    """Default strict BashTool denial message explains module settings, not a tool arg."""
+    tool = BashTool({})
+    result = await tool.execute({"command": "sudo whoami"})
+    assert not result.success
+    message = result.error["message"]
+    assert "tool-bash module settings" in message
+    assert "not a bash tool argument" in message
+    assert "safety_profile" in message
 
 
 class TestEdgeCases:
