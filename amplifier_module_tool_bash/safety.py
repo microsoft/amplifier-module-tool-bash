@@ -229,6 +229,11 @@ PROFILES: dict[str, SafetyProfile] = {
     "unrestricted": UNRESTRICTED_PROFILE,
 }
 
+_PERMISSIVE_BLOCKED_PATTERN_KEYS = frozenset(
+    (pattern.pattern, pattern.check_type)
+    for pattern in PERMISSIVE_PROFILE.blocked_patterns
+)
+
 
 class SafetyValidator:
     """Validates commands against safety rules based on configured profile.
@@ -281,23 +286,73 @@ class SafetyValidator:
             self._override_allows = self.config.safety_overrides.get("allow", [])
             self._override_blocks = self.config.safety_overrides.get("block", [])
 
-    def _blocked_pattern_hint(self) -> str:
+    def _is_blocked_in_permissive(
+        self,
+        command: str,
+        matched_pattern: BlockPattern,
+        parsed_commands: list[list[_ShellWord]],
+    ) -> bool:
+        """Return True if this pattern or command would still be blocked in permissive."""
+        if (
+            matched_pattern.pattern,
+            matched_pattern.check_type,
+        ) in _PERMISSIVE_BLOCKED_PATTERN_KEYS:
+            return True
+        try:
+            return any(
+                self._check_pattern(command, pattern, parsed_commands)
+                for pattern in PERMISSIVE_PROFILE.blocked_patterns
+            )
+        except _UnsafeShellSyntax:
+            return True
+
+    def _blocked_pattern_hint(
+        self,
+        command: str,
+        matched_pattern: BlockPattern,
+        parsed_commands: list[list[_ShellWord]],
+    ) -> str:
         """Return an accurate module-config hint for a profile-blocked command."""
+        blocked_in_permissive = self._is_blocked_in_permissive(
+            command, matched_pattern, parsed_commands
+        )
+        if self.profile.name == "permissive" or (
+            self.profile.allow_overrides and blocked_in_permissive
+        ):
+            return (
+                "Configure tool-bash module settings in Amplifier settings "
+                "(not a bash tool argument): add a narrow exact or prefix pattern "
+                "to allowed_commands or safety_overrides.allow (allowlist "
+                "patterns match the entire command line before block rules), or "
+                "set safety_profile to 'unrestricted'."
+            )
         if self.profile.allow_overrides:
             return (
                 "Configure tool-bash module settings in Amplifier settings "
-                "(not a bash tool argument): add a matching wildcard pattern "
+                "(not a bash tool argument): add a narrow exact or prefix pattern "
                 "to allowed_commands or safety_overrides.allow (for example "
-                "['sudo *'] or ['sudo apt *']), or set safety_profile to "
+                "['sudo apt-get update']; allowlist patterns match the entire "
+                "command line before block rules), or set safety_profile to "
                 "'permissive' or 'unrestricted'."
             )
+        if blocked_in_permissive:
+            return (
+                "The 'strict' profile ignores allowlist overrides. Ask the user "
+                "to configure tool-bash module settings in Amplifier settings "
+                "(not a bash tool argument): set safety_profile to 'standard' "
+                "with narrow allowed_commands or safety_overrides.allow patterns "
+                "(allowlist patterns match the entire command line before block "
+                "rules), or set safety_profile to 'unrestricted'."
+            )
         return (
-            "Configure tool-bash module settings in Amplifier settings "
-            "(not a bash tool argument): set safety_profile to "
-            "'permissive' (allows sudo while blocking rm -rf /), "
-            "'standard' with allowed_commands or safety_overrides.allow "
-            "wildcard patterns (for example ['sudo *'] or ['sudo apt *']), "
-            "or 'unrestricted'."
+            "The 'strict' profile ignores allowlist overrides. Ask the user to "
+            "configure tool-bash module settings in Amplifier settings "
+            "(not a bash tool argument): set safety_profile to 'standard' with "
+            "narrow allowed_commands or safety_overrides.allow patterns (for "
+            "example ['sudo apt-get update']; allowlist patterns match the "
+            "entire command line before block rules), 'permissive' (allows this "
+            "rule while keeping root rm -rf / and fork-bomb blocks), or "
+            "'unrestricted'."
         )
 
     def validate(self, command: str) -> SafetyResult:
@@ -327,7 +382,9 @@ class SafetyValidator:
                         allowed=False,
                         reason=pattern.reason,
                         matched_pattern=pattern.pattern,
-                        hint=self._blocked_pattern_hint(),
+                        hint=self._blocked_pattern_hint(
+                            command, pattern, parsed_commands
+                        ),
                     )
         except _UnsafeShellSyntax as exc:
             return SafetyResult(
